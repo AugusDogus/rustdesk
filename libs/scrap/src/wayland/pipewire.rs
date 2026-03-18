@@ -666,27 +666,7 @@ pub fn request_remote_desktop(
     if is_server_running() {
         path = screencast_portal::create_session(&portal, args)?;
     } else {
-        // Try remote_desktop_portal first, fall back to screencast_portal
-        // if RemoteDesktop interface is not available (e.g. on COSMIC)
-        match remote_desktop_portal::create_session(&portal, args) {
-            Ok(p) => path = p,
-            Err(e) => {
-                hbb_common::log::warn!(
-                    "RemoteDesktop portal unavailable ({}), falling back to ScreenCast portal",
-                    e
-                );
-                let mut args2: PropMap = HashMap::new();
-                args2.insert(
-                    "session_handle_token".to_string(),
-                    Variant(Box::new("u1".to_string())),
-                );
-                args2.insert(
-                    "handle_token".to_string(),
-                    Variant(Box::new("u1".to_string())),
-                );
-                path = screencast_portal::create_session(&portal, args2)?;
-            }
-        };
+        path = remote_desktop_portal::create_session(&portal, args)?;
     }
     handle_response(
         &conn,
@@ -1014,6 +994,16 @@ pub fn get_capturables() -> Result<Vec<PipeWireCapturable>, Box<dyn Error>> {
 // `screencast_portal` supports restore_token and persist_mode if the version is greater than or equal to 4.
 // `remote_desktop_portal` does not support restore_token and persist_mode.
 pub(crate) fn is_server_running() -> bool {
+    // On COSMIC, the RemoteDesktop portal is not available, so always use
+    // the ScreenCast portal codepath (same as when --server is running).
+    if std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_uppercase()
+        .contains("COSMIC")
+    {
+        return true;
+    }
+
     let v = IS_SERVER_RUNNING.load(Ordering::SeqCst);
     if v > 0 {
         return v == 1;
