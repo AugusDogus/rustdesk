@@ -56,14 +56,7 @@ fn map_err_scrap(err: String) -> io::Error {
         }
     } else {
         try_log(&err);
-        if err.contains("org.freedesktop.portal")
-            || err.contains("pipewire")
-            || err.contains("dbus")
-        {
-            io::Error::new(io::ErrorKind::Other, SCRAP_OTHER_VERSION_OR_X11_REQUIRED)
-        } else {
-            io::Error::new(io::ErrorKind::Other, SCRAP_X11_REQUIRED)
-        }
+        io::Error::new(io::ErrorKind::Other, err)
     }
 }
 

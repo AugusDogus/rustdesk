@@ -167,17 +167,34 @@ impl PipeWireCapturable {
     ) -> Self {
         // alternative to get screen resolution as stream.size is not always correct ex: on fractional scaling
         // https://github.com/rustdesk/rustdesk/issues/6116#issuecomment-1817724244
-        let physical_size = get_res(Self {
-            dbus_conn: conn.clone(),
-            fd: fd.clone(),
-            path: stream.path,
-            source_type: stream.source_type,
-            primary: false,
-            position: stream.position,
-            logical_size: stream.size,
-            physical_size: (0, 0),
-        })
-        .unwrap_or(stream.size);
+        //
+        // Skip the probe pipeline on compositors like COSMIC where creating a
+        // temporary GStreamer pipeline prevents the real capture pipeline from
+        // attaching to the same PipeWire node.  Fall back to the portal-reported
+        // stream size which is correct in the common case.
+        let physical_size = if std::env::var("XDG_CURRENT_DESKTOP")
+            .unwrap_or_default()
+            .to_uppercase()
+            .contains("COSMIC")
+        {
+            hbb_common::log::info!(
+                "Skipping get_res() probe on COSMIC, using portal-reported size {:?}",
+                stream.size
+            );
+            stream.size
+        } else {
+            get_res(Self {
+                dbus_conn: conn.clone(),
+                fd: fd.clone(),
+                path: stream.path,
+                source_type: stream.source_type,
+                primary: false,
+                position: stream.position,
+                logical_size: stream.size,
+                physical_size: (0, 0),
+            })
+            .unwrap_or(stream.size)
+        };
         *resolution.lock().unwrap() = Some(physical_size);
         Self {
             dbus_conn: conn,
