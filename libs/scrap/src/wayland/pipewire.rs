@@ -666,7 +666,18 @@ pub fn request_remote_desktop(
     if is_server_running() {
         path = screencast_portal::create_session(&portal, args)?;
     } else {
-        path = remote_desktop_portal::create_session(&portal, args)?;
+        // Try remote_desktop_portal first, fall back to screencast_portal
+        // if RemoteDesktop interface is not available (e.g. on COSMIC)
+        path = match remote_desktop_portal::create_session(&portal, args.clone()) {
+            Ok(p) => p,
+            Err(e) => {
+                hbb_common::log::warn!(
+                    "RemoteDesktop portal unavailable ({}), falling back to ScreenCast portal",
+                    e
+                );
+                screencast_portal::create_session(&portal, args)?
+            }
+        };
     }
     handle_response(
         &conn,
