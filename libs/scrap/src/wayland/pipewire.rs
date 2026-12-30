@@ -119,6 +119,102 @@ impl PwStreamInfo {
     pub fn get_position(&self) -> (i32, i32) {
         self.position
     }
+
+    /// Resolve desktop coordinates to a portal stream and stream-local coordinates.
+    pub fn pointer_position(streams: &[Self], x: f64, y: f64) -> Option<(u64, f64, f64)> {
+        streams.iter().find_map(|stream| {
+            let local_x = x - f64::from(stream.position.0);
+            let local_y = y - f64::from(stream.position.1);
+            // Preserve the existing single-screen scaling workaround. Multiple
+            // streams must be routed by their desktop bounds, not their order.
+            if streams.len() == 1
+                || (local_x >= 0.0
+                    && local_y >= 0.0
+                    && local_x < stream.size.0 as f64
+                    && local_y < stream.size.1 as f64)
+            {
+                Some((stream.path, local_x, local_y))
+            } else {
+                None
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod pointer_position_tests {
+    use super::PwStreamInfo;
+
+    fn stream(path: u64, position: (i32, i32), size: (usize, usize)) -> PwStreamInfo {
+        PwStreamInfo {
+            path,
+            source_type: 1,
+            position,
+            size,
+        }
+    }
+
+    #[test]
+    fn routes_both_monitors_independently_of_stream_order() {
+        let streams = [
+            stream(97, (1920, 0), (1920, 1080)),
+            stream(81, (0, 0), (1920, 1080)),
+        ];
+        assert_eq!(
+            PwStreamInfo::pointer_position(&streams, 960.0, 540.0),
+            Some((81, 960.0, 540.0))
+        );
+        assert_eq!(
+            PwStreamInfo::pointer_position(&streams, 2880.0, 540.0),
+            Some((97, 960.0, 540.0))
+        );
+        assert_eq!(
+            PwStreamInfo::pointer_position(&streams, 1920.0, 0.0),
+            Some((97, 0.0, 0.0))
+        );
+    }
+
+    #[test]
+    fn handles_negative_and_vertical_monitor_positions() {
+        let streams = [
+            stream(1, (0, 0), (1920, 1080)),
+            stream(2, (-1280, -720), (1280, 720)),
+        ];
+        assert_eq!(
+            PwStreamInfo::pointer_position(&streams, -640.0, -360.0),
+            Some((2, 640.0, 360.0))
+        );
+    }
+
+    #[test]
+    fn does_not_send_desktop_gaps_or_outer_edges_to_the_first_monitor() {
+        let streams = [
+            stream(1, (0, 0), (1920, 1080)),
+            stream(2, (2000, 0), (1920, 1080)),
+        ];
+        assert_eq!(
+            PwStreamInfo::pointer_position(&streams, 1950.0, 540.0),
+            None
+        );
+        assert_eq!(
+            PwStreamInfo::pointer_position(&streams, 3920.0, 540.0),
+            None
+        );
+        assert_eq!(
+            PwStreamInfo::pointer_position(&streams, 960.0, 1080.0),
+            None
+        );
+        assert_eq!(PwStreamInfo::pointer_position(&[], 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn preserves_single_stream_coordinate_conversion() {
+        let streams = [stream(97, (1920, 0), (1920, 1080))];
+        assert_eq!(
+            PwStreamInfo::pointer_position(&streams, 2880.0, 540.0),
+            Some((97, 960.0, 540.0))
+        );
+    }
 }
 
 #[derive(Debug)]
@@ -485,7 +581,12 @@ where
     m.sender = Some("org.freedesktop.portal.Desktop".into());
     m.interface = Some("org.freedesktop.portal.Request".into());
     conn.add_match(m, move |r: OrgFreedesktopPortalRequestResponse, c, m| {
-        debug!("Response from DBus: response: {:?}, message: {:?}", r, m);
+        // Response values may contain a persistent remote-control permission token.
+        debug!(
+            "Response from DBus: status: {}, result keys: {:?}",
+            r.response,
+            r.results.keys().collect::<Vec<_>>()
+        );
         match r.response {
             0 => {}
             1 => {
@@ -597,6 +698,7 @@ fn streams_from_response(response: OrgFreedesktopPortalRequestResponse) -> Vec<P
 static mut INIT: bool = false;
 const RESTORE_TOKEN: &str = "restore_token";
 const RESTORE_TOKEN_CONF_KEY: &str = "wayland-restore-token";
+const REMOTE_DESKTOP_RESTORE_TOKEN_EXT: &str = "remote-desktop.toml";
 const PIPEWIRE_DISPLAY_OFFSET_CONF_KEY: &str = "wayland-pipewire-display-offset";
 
 pub fn get_available_cursor_modes() -> Result<u32, dbus::Error> {
@@ -641,12 +743,12 @@ pub fn request_remote_desktop(
         Variant(Box::new("u1".to_string())),
     );
 
-    let mut is_support_restore_token = false;
-    if let Ok(version) = screencast_portal::version(&portal) {
-        if version >= 4 {
-            is_support_restore_token = true;
-        }
+    let is_support_restore_token = if is_server_running() {
+        screencast_portal::version(&portal).map(|version| version >= 4)
+    } else {
+        remote_desktop_portal::version(&portal).map(|version| version >= 2)
     }
+    .unwrap_or(false);
 
     // The following code may be improved.
     // https://flatpak.github.io/xdg-desktop-portal/#:~:text=To%20avoid%20a%20race%20condition
@@ -783,8 +885,22 @@ fn on_create_session_response(
                 failure.clone(),
             )?;
         } else {
-            // TODO: support persist_mode for remote_desktop_portal
             // https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html
+            // Combined screen and input consent belongs to SelectDevices, not SelectSources.
+            if is_support_restore_token {
+                // The server owns this file. UI processes save LocalConfig from
+                // their own snapshots and could overwrite a newly rotated token.
+                let mut saved_session: HashMap<String, String> = config::load_path(
+                    config::Config::file().with_extension(REMOTE_DESKTOP_RESTORE_TOKEN_EXT),
+                );
+                if let Some(restore_token) = saved_session
+                    .remove(RESTORE_TOKEN)
+                    .filter(|token| !token.is_empty())
+                {
+                    args.insert(RESTORE_TOKEN.to_string(), Variant(Box::new(restore_token)));
+                }
+                args.insert("persist_mode".to_string(), Variant(Box::new(2u32)));
+            }
 
             args.insert(
                 "handle_token".to_string(),
@@ -830,7 +946,15 @@ fn on_select_devices_response(
             Variant(Box::new("u3".to_string())),
         );
         // https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html
-        if is_server_running() {
+        // COSMIC supplies stream positions and accepts stream-local portal input.
+        let is_cosmic = std::env::var("XDG_CURRENT_DESKTOP")
+            .map(|desktop| {
+                desktop
+                    .split(':')
+                    .any(|name| name.eq_ignore_ascii_case("COSMIC"))
+            })
+            .unwrap_or(false);
+        if is_server_running() || is_cosmic {
             args.insert("multiple".into(), Variant(Box::new(true)));
         }
         args.insert("types".into(), Variant(Box::new(1u32))); //| 2u32)));
@@ -906,17 +1030,29 @@ fn on_start_response(
 ) -> Result<(), Box<dyn Error>> {
     move |r: OrgFreedesktopPortalRequestResponse, c, _| {
         let portal = get_portal(c);
-        // See `is_server_running()` to understand the following code.
-        if is_server_running() {
-            if is_support_restore_token {
-                if let Some(restore_token) = r.results.get(RESTORE_TOKEN) {
-                    if let Some(restore_token) = restore_token.as_str() {
-                        config::LocalConfig::set_option(
-                            RESTORE_TOKEN_CONF_KEY.to_owned(),
-                            restore_token.to_owned(),
-                        );
-                    }
-                }
+        if is_support_restore_token {
+            // Tokens are single-use. Save the replacement, or clear the consumed
+            // token if the user chose to allow this session only.
+            let restore_token = r
+                .results
+                .get(RESTORE_TOKEN)
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            if is_server_running() {
+                config::LocalConfig::set_option(
+                    RESTORE_TOKEN_CONF_KEY.to_owned(),
+                    restore_token.to_owned(),
+                );
+            } else {
+                config::store_path(
+                    config::Config::file().with_extension(REMOTE_DESKTOP_RESTORE_TOKEN_EXT),
+                    HashMap::from([(RESTORE_TOKEN, restore_token)]),
+                )
+                .map_err(|err| {
+                    DBusError(format!(
+                        "Could not save remote-desktop permission: {err}. Check that the RustDesk config directory is writable and has free space, then reconnect to approve sharing again."
+                    ))
+                })?;
             }
         }
 

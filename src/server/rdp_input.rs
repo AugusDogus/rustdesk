@@ -305,19 +305,20 @@ pub mod client {
     pub struct RdpInputMouse {
         conn: Arc<SyncConnection>,
         session: Path<'static>,
-        stream: PwStreamInfo,
-        resolution: (usize, usize),
+        streams: Vec<PwStreamInfo>,
         scale: Option<f64>,
-        position: (f64, f64),
     }
 
     impl RdpInputMouse {
         pub fn new(
             conn: Arc<SyncConnection>,
             session: Path<'static>,
-            stream: PwStreamInfo,
+            streams: Vec<PwStreamInfo>,
             resolution: (usize, usize),
         ) -> ResultType<Self> {
+            let stream = streams.first().ok_or_else(|| {
+                hbb_common::anyhow::anyhow!("Cannot create portal mouse: no shared screen streams")
+            })?;
             // https://github.com/rustdesk/rustdesk/pull/9019#issuecomment-2295252388
             // There may be a bug in Rdp input on Gnome util Ubuntu 24.04 (Gnome 46)
             //
@@ -336,14 +337,11 @@ pub mod client {
             } else {
                 None
             };
-            let pos = stream.get_position();
             Ok(Self {
                 conn,
                 session,
-                stream,
-                resolution,
+                streams,
                 scale,
-                position: (pos.0 as f64, pos.1 as f64),
             })
         }
     }
@@ -368,17 +366,23 @@ pub mod client {
             } else {
                 y as f64
             };
-            let x = x - self.position.0;
-            let y = y - self.position.1;
+            let Some((stream, x, y)) = PwStreamInfo::pointer_position(&self.streams, x, y) else {
+                log::trace!("Ignoring portal pointer position ({x}, {y}) outside shared screens");
+                return;
+            };
             let portal = get_portal(&self.conn);
-            let _ = remote_desktop_portal::notify_pointer_motion_absolute(
+            if let Err(error) = remote_desktop_portal::notify_pointer_motion_absolute(
                 &portal,
                 &self.session,
                 HashMap::new(),
-                self.stream.path as u32,
+                stream as u32,
                 x,
                 y,
-            );
+            ) {
+                log::error!(
+                    "Failed to move portal pointer on stream {stream} to ({x}, {y}): {error}"
+                );
+            }
         }
         fn mouse_move_relative(&mut self, x: i32, y: i32) {
             let x = if let Some(s) = self.scale {

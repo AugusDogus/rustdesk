@@ -199,6 +199,14 @@ pub fn core_main() -> Option<Vec<String>> {
         }
         std::thread::spawn(move || crate::start_server(false, no_server));
     } else {
+        #[cfg(target_os = "linux")]
+        if args[0] == "--portal-server" {
+            // Keep the portal session alive independently of the main window.
+            // Unlike --server, this mode uses RemoteDesktop input, not uinput.
+            crate::start_server(true, false);
+            return None;
+        }
+
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         // Root CLI management commands must talk to the user `--server` main IPC.
         // Example: `sudo rustdesk --option custom-rendezvous-server` should query the
